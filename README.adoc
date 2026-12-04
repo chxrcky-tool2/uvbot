@@ -76,7 +76,7 @@ create a fork, ill accept your push (if windows) and upstream. Make sure to reco
 
 == Links
 
-* https://discord.gg/GmRDUKRqE8 [Discord Server] Nice discord server btw! I left now
+* (https://discord.gg/GmRDUKRqE8)[Discord Server] Nice discord server btw! I left now
 
 == Thanks to
 
