@@ -1,3 +1,25 @@
+# v0.3.0-beta
+
+- Port to Geode 6.1.0, Android only
+- Record and correct the player position on every physics step instead of once per frame
+- Fix player 2 physics being recorded against player 1 data
+- Fix playback stalling forever after a checkpoint respawn or a skipped frame
+- Restore held buttons correctly after a practice mode respawn
+- Track every button separately so platformer left and right inputs are not dropped
+- Fix an out of bounds read at the end of the physics data during playback
+- Fix the TPS setting being reset to 240 every frame
+- Fix the hitbox thickness setting never being saved
+- Fix layout mode colors using the green channel for blue
+- Fix the foreign macro warning never showing
+- Foreign macros keep every input made on the same frame
+- Fix SLC macros always being reported as unsupported
+- Practice fix no longer restores sprites, particles and other visual pointers
+- Handle both players' rotation after a checkpoint load
+- Cache settings so hitbox drawing and the TPS loop stay fast on phones
+- Safer macro loading with truncated or damaged files
+- Show macro load and save results in the menu
+- Remove the Windows only recorder and desktop code
+
 
 # v0.2.0-beta
 
