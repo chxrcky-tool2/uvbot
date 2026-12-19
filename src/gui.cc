@@ -11,6 +11,7 @@
 
 namespace uv::gui {
     bool show = false;
+    ImVec2 window_pos(0.0f, 0.0f), window_size(0.0f, 0.0f);
     std::chrono::steady_clock::time_point toggle_time;
 
     static bool pushed_colors = false, hitboxes_colors_opened = false, lm_colors_opened = false;
@@ -482,6 +483,9 @@ namespace uv::gui {
         if (uv::bot::current_state == uv::bot::state::recording) ImGui::Begin("uvBot - Recording###uvBot", nullptr, flags);
         else if (uv::bot::current_state == uv::bot::state::playing) ImGui::Begin("uvBot - Playing###uvBot", nullptr, flags);
         else ImGui::Begin("uvBot###uvBot", nullptr, flags);
+
+        window_pos = ImGui::GetWindowPos();
+        window_size = ImGui::GetWindowSize();
 
         if (uv::installed_conflict_mods.empty()) draw_main_ui();
         else {
