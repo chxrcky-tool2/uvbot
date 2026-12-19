@@ -1,32 +1,32 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <map>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <type_traits>
 #include <utility>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include <Geode/Geode.hpp>
 
-#include <asp/fs/std.hpp>
-
 namespace uv {
-    inline std::filesystem::path std_path(std::filesystem::path p) {
-        return p;
-    }
-
-    inline std::filesystem::path std_path(asp::fs::Path const &p) {
-        return p.toStdPath().unwrapOr(std::filesystem::path{});
+    template <class P>
+    std::filesystem::path to_std_path(P const &p) {
+        if constexpr (std::is_convertible_v<P, std::filesystem::path>) {
+            return std::filesystem::path(p);
+        } else if constexpr (requires { p.toStdPath().unwrapOr(std::filesystem::path{}); }) {
+            return p.toStdPath().unwrapOr(std::filesystem::path{});
+        } else {
+            return std::filesystem::path(p.string());
+        }
     }
 
     inline std::string path_str(std::filesystem::path const &p) {
@@ -34,27 +34,68 @@ namespace uv {
         return std::string(reinterpret_cast<const char*>(s.data()), s.size());
     }
 
-    inline void open_folder(std::filesystem::path const &p) {
-        geode::utils::file::openFolder(asp::fs::Path::fromStdPath(p));
+    inline std::filesystem::path const &macro_dir() {
+        static const std::filesystem::path dir = to_std_path(geode::Mod::get()->getSaveDir()) / "Macros";
+        return dir;
     }
 
-    const std::filesystem::path macro_path = std_path(geode::Mod::get()->getSaveDir()) / "Macros";
-    const std::filesystem::path showcase_path = std_path(geode::Mod::get()->getSaveDir()) / "Showcases";
     extern std::vector<std::string> installed_conflict_mods;
-    
+
     namespace gui {
         extern bool show;
-        extern bool debug;
         extern std::chrono::time_point<std::chrono::steady_clock> toggle_time;
-        
+
         void setup(void);
         void draw(void);
     }
 
+    namespace hacks {
+        namespace cache {
+            extern bool dirty;
+
+            extern bool accuracy_fix, practice_fix;
+            extern bool speedhack, speedhack_classic, lock_delta;
+            extern bool hitboxes, trajectory;
+            extern bool noclip, noclip_p1, noclip_p2;
+            extern bool layout_mode, layout_shake, show_triggers, copy_hack;
+
+            extern float tps, speedhack_multiplier, hitboxes_thickness;
+            extern int trajectory_length;
+
+            extern cocos2d::ccColor4F hazards, hazards_fill, solids, solids_fill;
+            extern cocos2d::ccColor4F specials, specials_fill, player, player_fill;
+            extern cocos2d::ccColor3B lm_bg, lm_ground, lm_line, lm_mg, lm_ee;
+
+            void refresh(void);
+            void refresh_if_dirty(void);
+        }
+
+        template <typename T = bool>
+        T get(std::string id, T d) {
+            return geode::Mod::get()->getSavedValue<T>(id, d);
+        }
+
+        template <typename T = bool>
+        T set(std::string id, T d) {
+            cache::dirty = true;
+            return geode::Mod::get()->setSavedValue<T>(id, d);
+        }
+
+        namespace trajectory {
+            extern bool making_trajectory, trajectory_end;
+
+            void update(GJBaseGameLayer *gjbgl, PlayerObject *trajectory_players[2], cocos2d::CCDrawNode *trajectory_node);
+        }
+
+        namespace frame_stepper {
+            extern bool on;
+            extern int step_for;
+        }
+    }
+
     namespace bot {
-        // Frame type (u64)
         typedef unsigned long long frame_t;
-        
+
         struct input_action {
             frame_t frame;
             unsigned char flags;
@@ -70,30 +111,27 @@ namespace uv {
         extern std::vector<physic_action> physic_player_1_actions;
         extern std::vector<physic_action> physic_player_2_actions;
 
-        extern int current_input_action;
-        extern int current_physic_player_1_action;
-        extern int current_physic_player_2_action;
-        
         enum state: int {
             none = 0,
             recording,
             playing,
         };
-        
+
         extern state current_state;
-        
+
         extern float record_tps;
-        
+
         frame_t get_frame(void);
-        
+
         void reset(void);
+        void state_changed(void);
         bool button(bool held, int button, bool player_1);
-        void update_input(GJBaseGameLayer *self, float delta);
-        void update_physics(GJBaseGameLayer *self, float delta);
+        void update_input(GJBaseGameLayer *self);
+        void update_physics(GJBaseGameLayer *self);
 
         void clear(void);
-        void save(std::string name);
-        void load(std::string name);
+        bool save(std::string name);
+        bool load(std::string name);
 
         namespace foreign {
             enum error {
@@ -102,76 +140,15 @@ namespace uv {
                 unsupported_slc_v2,
                 unsupported_slc_v3,
             };
-            
+
             extern std::vector<std::string> supported_exts;
 
             error load(std::string name);
         }
     }
-    
-    namespace recorder {
-        struct options {
-            int width, height;
-            float fps, excess_render;
-            std::string codec, bitrate;
-            std::string output_path;
-            std::string custom_options;
-            bool hide_end_level_screen, fade_out;
-        };
 
-        void start(options opt);
-        void update(void);
-        void end(void);
-
-        extern bool recording;
-        extern options recording_options;
-        
-        namespace audio {
-            struct options {
-                std::string output_path;
-                float music_volume, sfx_volume;
-                float excess_render;
-            };
-            
-            void init(options opt);
-            void start(void);
-            void end(void);
-
-            extern bool recording;
-            extern options recording_options;
-        }
-
-        void merge(std::string video, std::string audio, std::string output, std::string args);
-        void raw(std::string args);
-        bool process_done(void);
-    }
-    
-    namespace hacks {
-        template <typename T = bool>
-        T get(std::string id, T d) {
-            return geode::Mod::get()->getSavedValue<T>(id, d);
-        }
-        
-        template <typename T = bool>
-        T set(std::string id, T d) {
-            return geode::Mod::get()->setSavedValue<T>(id, d);
-        }
-
-        namespace trajectory {
-            extern bool making_trajectory, trajectory_end;
-            
-            void update(GJBaseGameLayer *gjbgl, PlayerObject *trajectory_players[2], cocos2d::CCDrawNode *trajectory_node);
-        }
-
-        namespace frame_stepper {
-            extern bool on;
-            extern int step_for;
-        }
-    }
-    
     namespace practice_fix {
         #define UV_CP_FIELDS(X) \
-            X(m_mainLayer) \
             X(m_wasTeleported) \
             X(m_fixGravityBug) \
             X(m_reverseSync) \
@@ -182,7 +159,6 @@ namespace uv {
             X(m_dashStartTime) \
             X(m_dashRing) \
             X(m_slopeStartTime) \
-            X(m_justPlacedStreak) \
             X(m_maybeLastGroundObject) \
             X(m_collisionLogTop) \
             X(m_collisionLogBottom) \
@@ -211,7 +187,6 @@ namespace uv {
             X(m_scaleXRelated4) \
             X(m_scaleXRelated5) \
             X(m_isCollidingWithSlope) \
-            X(m_dashFireSprite) \
             X(m_isBallRotating) \
             X(m_unk669) \
             X(m_currentSlope3) \
@@ -227,84 +202,25 @@ namespace uv {
             X(m_rotateSpeed) \
             X(m_isRotating) \
             X(m_isBallRotating2) \
-            X(m_hasGlow) \
-            X(m_isHidden) \
-            X(m_ghostType) \
-            X(m_ghostTrail) \
-            X(m_iconSprite) \
-            X(m_iconSpriteSecondary) \
-            X(m_iconSpriteWhitener) \
-            X(m_iconGlow) \
-            X(m_vehicleSprite) \
-            X(m_vehicleSpriteSecondary) \
-            X(m_birdVehicle) \
-            X(m_vehicleSpriteWhitener) \
-            X(m_vehicleGlow) \
-            X(m_swingFireMiddle) \
-            X(m_swingFireBottom) \
-            X(m_swingFireTop) \
-            X(m_dashSpritesContainer) \
-            X(m_regularTrail) \
-            X(m_shipStreak) \
-            X(m_waveTrail) \
             X(m_speedMultiplier) \
             X(m_yStart) \
             X(m_gravity) \
-            X(m_trailingParticleLife) \
             X(m_unk648) \
             X(m_gameModeChangedTime) \
             X(m_padRingRelated) \
-            X(m_maybeReducedEffects) \
             X(m_maybeIsFalling) \
-            X(m_shouldTryPlacingCheckpoint) \
-            X(m_playEffects) \
             X(m_maybeCanRunIntoBlocks) \
-            X(m_hasGroundParticles) \
-            X(m_hasShipParticles) \
             X(m_isOnGround3) \
-            X(m_checkpointTimeout) \
-            X(m_lastCheckpointTime) \
             X(m_lastJumpTime) \
             X(m_lastFlipTime) \
-            X(m_flashTime) \
-            X(m_flashRelated) \
-            X(m_flashRelated1) \
-            X(m_colorRelated2) \
-            X(m_flashRelated3) \
             X(m_lastSpiderFlipTime) \
             X(m_unkBool5) \
-            X(m_maybeIsVehicleGlowing) \
-            X(m_switchWaveTrailColor) \
-            X(m_practiceDeathEffect) \
             X(m_accelerationOrSpeed) \
             X(m_snapDistance) \
             X(m_ringJumpRelated) \
             X(m_ringRelatedSet) \
             X(m_objectSnappedTo) \
-            X(m_pendingCheckpoint) \
-            X(m_onFlyCheckpointTries) \
-            X(m_robotSprite) \
-            X(m_spiderSprite) \
-            X(m_maybeSpriteRelated) \
-            X(m_playerGroundParticles) \
-            X(m_trailingParticles) \
-            X(m_shipClickParticles) \
-            X(m_vehicleGroundParticles) \
-            X(m_ufoClickParticles) \
-            X(m_robotBurstParticles) \
-            X(m_dashParticles) \
-            X(m_swingBurstParticles1) \
-            X(m_swingBurstParticles2) \
-            X(m_useLandParticles0) \
-            X(m_landParticles0) \
-            X(m_landParticles1) \
-            X(m_landParticlesAngle) \
-            X(m_landParticleRelatedY) \
-            X(m_playerStreak) \
             X(m_streakStrokeWidth) \
-            X(m_disableStreakTint) \
-            X(m_alwaysShowStreak) \
-            X(m_shipStreakType) \
             X(m_slopeRotation) \
             X(m_currentSlopeYVelocity) \
             X(m_unk3d0) \
@@ -317,12 +233,6 @@ namespace uv {
             X(m_collidedBottomMaxY) \
             X(m_collidedLeftMaxX) \
             X(m_collidedRightMinX) \
-            X(m_fadeOutStreak) \
-            X(m_canPlaceCheckpoint) \
-            X(m_colorRelated) \
-            X(m_secondColorRelated) \
-            X(m_hasCustomGlowColor) \
-            X(m_glowColor) \
             X(m_maybeIsColliding) \
             X(m_jumpBuffered) \
             X(m_stateRingJump) \
@@ -349,7 +259,6 @@ namespace uv {
             X(m_isRobot) \
             X(m_isSpider) \
             X(m_isUpsideDown) \
-            X(m_isDead) \
             X(m_isOnGround) \
             X(m_isGoingLeft) \
             X(m_isSideways) \
@@ -365,7 +274,6 @@ namespace uv {
             X(m_playerSpeed) \
             X(m_shipRotation) \
             X(m_lastPortalPos) \
-            X(m_unkUnused3) \
             X(m_isOnGround2) \
             X(m_lastLandTime) \
             X(m_platformerVelocityRelated) \
@@ -373,16 +281,12 @@ namespace uv {
             X(m_scaleXRelatedTime) \
             X(m_decreaseBoostSlide) \
             X(m_unkA29) \
-            X(m_isLocked) \
-            X(m_controlsDisabled) \
             X(m_lastGroundedPos) \
             X(m_touchingRings) \
             X(m_touchedRings) \
             X(m_lastActivatedPortal) \
             X(m_hasEverJumped) \
             X(m_hasEverHitRing) \
-            X(m_playerColor1) \
-            X(m_playerColor2) \
             X(m_position) \
             X(m_isSecondPlayer) \
             X(m_unkA99) \
@@ -391,11 +295,6 @@ namespace uv {
             X(m_unkAAC) \
             X(m_unkAngle1) \
             X(m_yVelocityRelated3) \
-            X(m_defaultMiniIcon) \
-            X(m_swapColors) \
-            X(m_switchDashFireColor) \
-            X(m_followRelated) \
-            X(m_playerFollowFloats) \
             X(m_unk838) \
             X(m_stateOnGround) \
             X(m_stateUnk) \
@@ -428,7 +327,6 @@ namespace uv {
             X(m_platformerMovingRight) \
             X(m_isSlidingRight) \
             X(m_maybeChangedDirectionAngle) \
-            X(m_unkUnused2) \
             X(m_isPlatformer) \
             X(m_stateNoAutoJump) \
             X(m_stateDartSlide) \
@@ -443,26 +341,11 @@ namespace uv {
             X(m_playerSpeedAC) \
             X(m_fixRobotJump) \
             X(m_holdingButtons) \
-            X(m_inputsLocked) \
-            X(m_currentRobotAnimation) \
-            X(m_gv0123) \
-            X(m_iconRequestID) \
-            X(m_robotBatchNode) \
-            X(m_spiderBatchNode) \
-            X(m_unk958) \
-            X(m_robotFire) \
-            X(m_unkUnused) \
-            X(m_gameLayer) \
-            X(m_parentLayer) \
-            X(m_actionManager) \
             X(m_isOutOfBounds) \
-            X(m_fallStartY) \
-            X(m_disablePlayerSqueeze) \
-            X(m_robotAnimation1Enabled) \
-            X(m_robotAnimation2Enabled) \
-            X(m_spiderAnimationEnabled) \
-            X(m_ignoreDamage) \
-            X(m_enable22Changes)
+            X(m_fallStartY)
+
+        template <class T>
+        inline constexpr bool restorable_v = !std::is_pointer_v<std::remove_cvref_t<T>> || std::is_convertible_v<std::remove_cvref_t<T>, GameObject*>;
 
         struct checkpoint_data_base {};
 
@@ -482,6 +365,8 @@ namespace uv {
 
         void log_missing_fields(void);
         checkpoint_data from_playerobject(PlayerObject *po);
-        void restore_playerobject(PlayerObject *po, checkpoint_data cpd);
+        void restore_playerobject(PlayerObject *po, checkpoint_data const &cpd);
+        void expect_rotation(PlayerObject *po);
+        bool take_rotation_override(PlayerObject *po);
     }
 }

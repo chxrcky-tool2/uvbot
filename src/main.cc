@@ -6,24 +6,19 @@
 
 namespace uv {
     std::vector<std::string> installed_conflict_mods;
-};
+}
 
 $on_mod(Loaded) {
     ImGuiCocos::get().setup(uv::gui::setup).draw(uv::gui::draw);
     uv::practice_fix::log_missing_fields();
-    
-    std::vector<std::filesystem::path> paths = {
-        uv::macro_path,
-        uv::showcase_path,
-    };
+    uv::hacks::cache::refresh();
 
-    for (auto &path : paths) {
-        std::error_code error;
-        if (std::filesystem::is_directory(path, error)) continue;
-        std::filesystem::create_directories(path, error);
-        if (error) geode::log::warn("Couldn't create '{}': {}", uv::path_str(path), error.message());
+    std::error_code error;
+    if (!std::filesystem::is_directory(uv::macro_dir(), error)) {
+        std::filesystem::create_directories(uv::macro_dir(), error);
+        if (error) geode::log::warn("Couldn't create '{}': {}", uv::path_str(uv::macro_dir()), error.message());
     }
-    
+
     const std::vector<std::string> conflict_mods = {
         "syzzi.click_between_frames",
         "tobyadd.gdh",
@@ -44,8 +39,6 @@ $on_mod(Loaded) {
             "cocos2d::CCKeyboardDispatcher::dispatchKeyboardMSG",
             "cocos2d::CCTouchDispatcher::touches",
             "cocos2d::CCEGLView::swapBuffers",
-            "cocos2d::CCEGLView::toggleFullScreen",
-            "cocos2d::CCEGLView::onGLFWKeyCallback",
         };
         for (auto &i : hooks) {
             if (essential_hooks.contains(static_cast<std::string>(i->getDisplayName()))) continue;

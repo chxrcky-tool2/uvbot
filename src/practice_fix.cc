@@ -10,14 +10,14 @@ namespace uv::practice_fix {
     namespace {
         template <class P, class D>
         void save_fields(P *po, D &data) {
-            #define UV_CP_SAVE(name) if constexpr (requires { po->name; }) data.name = po->name;
+            #define UV_CP_SAVE(name) if constexpr (requires { po->name; }) { if constexpr (restorable_v<decltype(po->name)>) data.name = po->name; }
             UV_CP_FIELDS(UV_CP_SAVE)
             #undef UV_CP_SAVE
         }
 
         template <class P, class D>
         void load_fields(P *po, D const &data) {
-            #define UV_CP_LOAD(name) if constexpr (requires { po->name; }) po->name = data.name;
+            #define UV_CP_LOAD(name) if constexpr (requires { po->name; }) { if constexpr (restorable_v<decltype(po->name)>) po->name = data.name; }
             UV_CP_FIELDS(UV_CP_LOAD)
             #undef UV_CP_LOAD
         }
@@ -30,6 +30,8 @@ namespace uv::practice_fix {
             #undef UV_CP_MISSING
             return missing;
         }
+
+        PlayerObject *rotation_targets[2] = { nullptr, nullptr };
     }
 
     void log_missing_fields(void) {
@@ -45,33 +47,49 @@ namespace uv::practice_fix {
         return data;
     }
 
-    void restore_playerobject(PlayerObject *po, checkpoint_data data) {
+    void restore_playerobject(PlayerObject *po, checkpoint_data const &data) {
         po->setRotation(data.rotation);
         load_fields(po, data);
     }
+
+    void expect_rotation(PlayerObject *po) {
+        if (!po) return;
+        for (PlayerObject *&target : rotation_targets) {
+            if (target == po) return;
+        }
+        for (PlayerObject *&target : rotation_targets) {
+            if (!target) {
+                target = po;
+                return;
+            }
+        }
+    }
+
+    bool take_rotation_override(PlayerObject *po) {
+        for (PlayerObject *&target : rotation_targets) {
+            if (target == po) {
+                target = nullptr;
+                return true;
+            }
+        }
+        return false;
+    }
 }
-
-static bool override_rotation = false;
-
-// Funky GD physics lmao
-// Thanks ChatGPT
 
 class $modify(PlayerObject) {
     void updateRotation(float p0) {
         float old_rotation = this->getRotation();
-        
+
         PlayerObject::updateRotation(p0);
-        
-        if (override_rotation) {
-            override_rotation = false;
-            this->setRotation(old_rotation);
-        }
+
+        if (uv::practice_fix::take_rotation_override(this)) this->setRotation(old_rotation);
     }
 };
 
 class $modify(HookedCheckpointObject, CheckpointObject) {
     struct Fields {
         uv::practice_fix::checkpoint_data p1, p2;
+        bool has_p2 = false;
     };
 };
 
@@ -82,6 +100,7 @@ class $modify(PlayLayer) {
         if (cp) {
             HookedCheckpointObject *hooked = static_cast<HookedCheckpointObject*>(cp);
             hooked->m_fields->p1 = uv::practice_fix::from_playerobject(this->m_player1);
+            hooked->m_fields->has_p2 = this->m_player2 != nullptr;
             if (this->m_player2) hooked->m_fields->p2 = uv::practice_fix::from_playerobject(this->m_player2);
         }
 
@@ -91,10 +110,14 @@ class $modify(PlayLayer) {
     void loadFromCheckpoint(CheckpointObject *cp) {
         PlayLayer::loadFromCheckpoint(cp);
 
-        if (uv::hacks::get<bool>("practice-fix", true)) {
-            uv::practice_fix::restore_playerobject(this->m_player1, static_cast<HookedCheckpointObject*>(cp)->m_fields->p1);
-            if (this->m_player2) uv::practice_fix::restore_playerobject(this->m_player2, static_cast<HookedCheckpointObject*>(cp)->m_fields->p2);
-            override_rotation = true;
+        if (!cp || !uv::hacks::cache::practice_fix) return;
+
+        HookedCheckpointObject *hooked = static_cast<HookedCheckpointObject*>(cp);
+        uv::practice_fix::restore_playerobject(this->m_player1, hooked->m_fields->p1);
+        uv::practice_fix::expect_rotation(this->m_player1);
+        if (this->m_player2 && hooked->m_fields->has_p2) {
+            uv::practice_fix::restore_playerobject(this->m_player2, hooked->m_fields->p2);
+            uv::practice_fix::expect_rotation(this->m_player2);
         }
     }
 };

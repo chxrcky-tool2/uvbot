@@ -22,23 +22,39 @@ namespace uv::bot::foreign {
         ".slc",
     };
 
-    #define READ(f, t, p) (f).read(reinterpret_cast<char*>(p), sizeof(t))
+    namespace {
+        template <class T>
+        bool read_into(std::ifstream &f, T *value) {
+            f.read(reinterpret_cast<char*>(value), sizeof(T));
+            return static_cast<bool>(f);
+        }
+
+        unsigned char make_flags(int button, bool player_1, bool hold) {
+            int index = std::clamp(button - 1, 0, 2) + (player_1 ? 0 : 3);
+            return static_cast<unsigned char>((index << 1) | (hold ? 1 : 0));
+        }
+
+        void finish(void) {
+            std::stable_sort(uv::bot::input_actions.begin(), uv::bot::input_actions.end(), [](uv::bot::input_action const &a, uv::bot::input_action const &b) { return a.frame < b.frame; });
+            std::stable_sort(uv::bot::physic_player_1_actions.begin(), uv::bot::physic_player_1_actions.end(), [](uv::bot::physic_action const &a, uv::bot::physic_action const &b) { return a.frame < b.frame; });
+            std::stable_sort(uv::bot::physic_player_2_actions.begin(), uv::bot::physic_player_2_actions.end(), [](uv::bot::physic_action const &a, uv::bot::physic_action const &b) { return a.frame < b.frame; });
+            uv::hacks::cache::refresh();
+            uv::bot::record_tps = uv::hacks::cache::tps;
+        }
+    }
 
     static error load_re3(std::ifstream &f) {
         float tps;
-        READ(f, float, &tps);
+        if (!read_into(f, &tps)) return error::unsupported;
 
-        uv::hacks::set("tps", std::max(240.0f, tps));
+        uv::hacks::set<float>("tps", std::max(240.0f, tps));
 
         unsigned int p1_size, p2_size, p1_input_size, p2_input_size;
-        READ(f, unsigned int, &p1_size);
-        READ(f, unsigned int, &p2_size);
-        READ(f, unsigned int, &p1_input_size);
-        READ(f, unsigned int, &p2_input_size);
+        if (!read_into(f, &p1_size) || !read_into(f, &p2_size) || !read_into(f, &p1_input_size) || !read_into(f, &p2_input_size)) return error::unsupported;
 
         for (unsigned int i = 0; i < p1_size + p2_size; i++) {
             RE_physic src_act;
-            READ(f, RE_physic, &src_act);
+            if (!read_into(f, &src_act)) return error::unsupported;
 
             uv::bot::physic_action act;
             act.frame = src_act.frame;
@@ -51,69 +67,70 @@ namespace uv::bot::foreign {
             else uv::bot::physic_player_2_actions.push_back(act);
         }
 
-        // Intermix P1 + P2
-        std::map<std::uint64_t, uv::bot::input_action> inputs;
-        
         for (unsigned int i = 0; i < p1_input_size + p2_input_size; i++) {
             RE_input src_act;
-            READ(f, RE_input, &src_act);
+            if (!read_into(f, &src_act)) return error::unsupported;
 
             uv::bot::input_action act;
             act.frame = src_act.frame;
-            act.flags = ((src_act.button - 1 + (3 - src_act.player_1 * 3)) << 1) + src_act.hold;
+            act.flags = make_flags(src_act.button, src_act.player_1, src_act.hold);
 
-            inputs[src_act.frame] = act;
+            uv::bot::input_actions.push_back(act);
         }
-
-        for (auto &i : inputs) uv::bot::input_actions.push_back(i.second);
 
         return error::none;
     }
 
     static error load_slc_v1(std::ifstream &f) {
         double tps;
-        READ(f, double, &tps);
-        uv::hacks::set<float>("tps", static_cast<float>(tps));
+        if (!read_into(f, &tps)) return error::unsupported;
+        uv::hacks::set<float>("tps", std::max(240.0f, static_cast<float>(tps)));
 
         std::uint32_t action_count;
-        READ(f, std::uint32_t, &action_count);
+        if (!read_into(f, &action_count)) return error::unsupported;
 
         for (std::uint32_t i = 0; i < action_count; i++) {
             std::uint32_t action;
-            READ(f, std::uint32_t, &action);
+            if (!read_into(f, &action)) return error::unsupported;
 
             uv::bot::input_action act;
             act.frame = action >> 4;
-            int p2 = (action & 0b1000) > 0;
-            int button = ((action & 0b110) >> 1) - 1;
-            int hold = action & 0b0001;
-            act.flags = (((p2 * 3) + button) << 1) + hold;
-            
-            uv::bot::input_actions.push_back(act);
-        }
+            bool p2 = (action & 0b1000) != 0;
+            int button = static_cast<int>((action & 0b110) >> 1);
+            bool hold = (action & 0b0001) != 0;
+            act.flags = make_flags(button, !p2, hold);
 
-        if (!f.eof()) {
-            // TODO: add random seed
+            uv::bot::input_actions.push_back(act);
         }
 
         return error::none;
     }
-    
+
     static error load_slc(std::ifstream &f) {
-        char magic[4];
+        char magic[4] = {};
         f.read(magic, 4);
+        f.clear();
         f.seekg(0);
-        if (memcmp(magic, "SILL", 4)) return error::unsupported_slc_v2;
-        else if (memcmp(magic, "SLC3", 4)) return error::unsupported_slc_v3;
+        if (std::memcmp(magic, "SLC3", 4) == 0) return error::unsupported_slc_v3;
+        if (std::memcmp(magic, "SILL", 4) == 0) return error::unsupported_slc_v2;
         return load_slc_v1(f);
     }
-    
+
     error load(std::string name) {
         uv::bot::clear();
-        std::ifstream f(uv::macro_path / name, std::ios::binary);
+        std::ifstream f(uv::macro_dir() / name, std::ios::binary);
+        if (!f) return error::unsupported;
 
-        if (name.ends_with(".re3")) return load_re3(f);
-        if (name.ends_with(".slc")) return load_slc(f);
-        return error::unsupported;
+        error result = error::unsupported;
+        if (name.ends_with(".re3")) result = load_re3(f);
+        else if (name.ends_with(".slc")) result = load_slc(f);
+
+        if (result != error::none) {
+            uv::bot::clear();
+            return result;
+        }
+
+        finish();
+        return result;
     }
 }

@@ -1,8 +1,5 @@
-#include <cstdio>
-
 #include <Geode/Geode.hpp>
 
-#include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 
@@ -13,263 +10,352 @@ namespace uv::bot {
     std::vector<physic_action> physic_player_1_actions;
     std::vector<physic_action> physic_player_2_actions;
 
-    int current_input_action = 0;
-    int current_physic_player_1_action = 0;
-    int current_physic_player_2_action = 0;
     float record_tps = 0.0f;
 
     state current_state = state::none;
 
-    bool permit_press = false;
-    bool p1_holding, p2_holding = false;
+    namespace {
+        constexpr unsigned char macro_version = 2;
+        constexpr frame_t no_frame = static_cast<frame_t>(-1);
 
-    const unsigned char macro_version = 2;
-    
+        bool permit_press = false;
+        bool needs_seek = true;
+        bool holding[6] = {};
+
+        std::size_t input_cursor = 0;
+        std::size_t physic_cursor_1 = 0;
+        std::size_t physic_cursor_2 = 0;
+        frame_t last_physics_frame = no_frame;
+
+        template <class V>
+        std::size_t first_at_or_after(V const &actions, frame_t frame) {
+            auto it = std::lower_bound(actions.begin(), actions.end(), frame, [](auto const &a, frame_t f) {
+                return a.frame < f;
+            });
+            return static_cast<std::size_t>(it - actions.begin());
+        }
+
+        void rebuild_holding_from_inputs(std::size_t until) {
+            for (bool &h : holding) h = false;
+            bool found[6] = {};
+            int remaining = 6;
+            for (std::size_t i = until; i > 0 && remaining > 0; i--) {
+                input_action const &a = input_actions[i - 1];
+                int slot = (a.flags & 0x7F) >> 1;
+                if (slot < 0 || slot > 5 || found[slot]) continue;
+                found[slot] = true;
+                holding[slot] = (a.flags & 1) != 0;
+                remaining--;
+            }
+        }
+
+        template <class P>
+        bool holding_of(P *player, int button, bool fallback) {
+            if (!player) return fallback;
+            if constexpr (requires { static_cast<bool>(player->m_holdingButtons[button]); }) {
+                return static_cast<bool>(player->m_holdingButtons[button]);
+            } else {
+                return fallback;
+            }
+        }
+
+        bool player_is_holding(GJBaseGameLayer *self, int slot) {
+            PlayerObject *player = slot < 3 ? self->m_player1 : self->m_player2;
+            return holding_of(player, slot % 3 + 1, holding[slot]);
+        }
+
+        void apply_input(GJBaseGameLayer *self, unsigned char flags) {
+            int slot = (flags & 0x7F) >> 1;
+            if (slot < 0 || slot > 5) return;
+            bool down = (flags & 1) != 0;
+            permit_press = true;
+            self->handleButton(down, slot % 3 + 1, slot < 3);
+            permit_press = false;
+            holding[slot] = down;
+        }
+
+        void seek(GJBaseGameLayer *self, frame_t frame) {
+            input_cursor = first_at_or_after(input_actions, frame);
+            physic_cursor_1 = first_at_or_after(physic_player_1_actions, frame);
+            physic_cursor_2 = first_at_or_after(physic_player_2_actions, frame);
+            last_physics_frame = no_frame;
+
+            bool desired[6] = {};
+            bool found[6] = {};
+            int remaining = 6;
+            for (std::size_t i = input_cursor; i > 0 && remaining > 0; i--) {
+                input_action const &a = input_actions[i - 1];
+                int slot = (a.flags & 0x7F) >> 1;
+                if (slot < 0 || slot > 5 || found[slot]) continue;
+                found[slot] = true;
+                desired[slot] = (a.flags & 1) != 0;
+                remaining--;
+            }
+
+            for (int slot = 0; slot < 6; slot++) {
+                bool actual = player_is_holding(self, slot);
+                if (desired[slot] == actual) {
+                    holding[slot] = desired[slot];
+                    continue;
+                }
+                apply_input(self, static_cast<unsigned char>((slot << 1) | (desired[slot] ? 1 : 0)));
+            }
+        }
+
+        void apply_physics(PlayerObject *player, physic_action const &action) {
+            if (!player) return;
+            player->m_position.x = action.x;
+            player->m_position.y = action.y;
+            player->setRotation(action.rotation);
+            player->m_yVelocity = action.y_velocity;
+        }
+
+        void record_physics(std::vector<physic_action> &actions, PlayerObject *player, frame_t frame) {
+            if (!player) return;
+            if (!actions.empty() && actions.back().frame >= frame) return;
+            actions.push_back(physic_action {
+                frame,
+                static_cast<float>(player->m_position.x),
+                static_cast<float>(player->m_position.y),
+                player->getRotation(),
+                static_cast<double>(player->m_yVelocity),
+            });
+        }
+
+        void play_physics(std::vector<physic_action> const &actions, std::size_t &cursor, PlayerObject *player, frame_t frame) {
+            while (cursor < actions.size() && actions[cursor].frame < frame) cursor++;
+            if (cursor >= actions.size()) return;
+            if (actions[cursor].frame != frame) return;
+            apply_physics(player, actions[cursor]);
+        }
+
+        template <class T>
+        void write_value(std::ofstream &file, T const &value) {
+            file.write(reinterpret_cast<const char*>(&value), sizeof(T));
+        }
+
+        template <class T>
+        bool read_value(std::ifstream &file, T &value) {
+            file.read(reinterpret_cast<char*>(&value), sizeof(T));
+            return static_cast<bool>(file);
+        }
+
+        void write_physics(std::ofstream &file, std::vector<physic_action> const &actions) {
+            for (auto const &i : actions) {
+                write_value(file, i.frame);
+                write_value(file, i.x);
+                write_value(file, i.y);
+                write_value(file, i.rotation);
+                write_value(file, i.y_velocity);
+            }
+        }
+
+        bool read_physics(std::ifstream &file, std::vector<physic_action> &actions, int amount) {
+            for (int i = 0; i < amount; i++) {
+                physic_action action;
+                if (!read_value(file, action.frame)) return false;
+                if (!read_value(file, action.x)) return false;
+                if (!read_value(file, action.y)) return false;
+                if (!read_value(file, action.rotation)) return false;
+                if (!read_value(file, action.y_velocity)) return false;
+                actions.push_back(action);
+            }
+            return true;
+        }
+    }
+
     frame_t get_frame(void) {
         PlayLayer *pl = PlayLayer::get();
         return pl ? static_cast<frame_t>(pl->m_gameState.m_currentProgress) : 0;
     }
 
+    void state_changed(void) {
+        input_cursor = 0;
+        physic_cursor_1 = 0;
+        physic_cursor_2 = 0;
+        last_physics_frame = no_frame;
+        needs_seek = true;
+        for (bool &h : holding) h = false;
+    }
+
     void reset(void) {
+        last_physics_frame = no_frame;
         if (current_state == state::recording) {
             frame_t frame = get_frame();
-            std::erase_if(input_actions, [frame](input_action action) { return action.frame >= frame; });
-            std::erase_if(physic_player_1_actions, [frame](physic_action action) { return action.frame >= frame; });
-            std::erase_if(physic_player_2_actions, [frame](physic_action action) { return action.frame >= frame; });
+            std::erase_if(input_actions, [frame](input_action const &action) { return action.frame >= frame; });
+            std::erase_if(physic_player_1_actions, [frame](physic_action const &action) { return action.frame >= frame; });
+            std::erase_if(physic_player_2_actions, [frame](physic_action const &action) { return action.frame >= frame; });
+            rebuild_holding_from_inputs(input_actions.size());
         } else if (current_state == state::playing) {
-            current_input_action = 0;
-            current_physic_player_1_action = 0;
-            current_physic_player_2_action = 0;
+            needs_seek = true;
         }
     }
 
     bool button(bool held, int button, bool player_1) {
         if (current_state == state::recording) {
-            if (player_1 && held == p1_holding) return true;
-            if (!player_1 && held == p2_holding) return true;
-            if (player_1) p1_holding = held;
-            else p2_holding = held;
-            
-            // Map button + player_1 to 0..5
-            int action_button = button + ((1 - player_1) * 3 - 1);
-            frame_t frame = get_frame();
+            int slot = (player_1 ? 0 : 3) + (button - 1);
+            if (slot < 0 || slot > 5) return true;
+            if (holding[slot] == held) return true;
+            holding[slot] = held;
+
             input_actions.push_back(input_action {
-                frame,
-                static_cast<unsigned char>(held + (action_button << 1))
+                get_frame(),
+                static_cast<unsigned char>((held ? 1 : 0) | (slot << 1)),
             });
-            
             return true;
-        } else if (current_state == state::playing) {
-            return permit_press;
         }
+        if (current_state == state::playing) return permit_press;
         return true;
     }
-    
-    void update_input(GJBaseGameLayer *self, float delta) {
-        if (current_state == state::none) return;
+
+    void update_input(GJBaseGameLayer *self) {
+        if (current_state != state::playing) return;
 
         frame_t frame = get_frame();
 
-        if (current_state == state::playing) {
-            input_action this_action;
-            while (current_input_action < input_actions.size() && input_actions[current_input_action].frame == frame) {
-                this_action = input_actions[current_input_action];
-                
-                int button = (this_action.flags >> 1) % 3 + 1;
-                permit_press = true;
-                self->handleButton(this_action.flags & 1, button, (this_action.flags >> 1) < 3);
-                permit_press = false;
-                
-                current_input_action++;
-            }
+        if (needs_seek) {
+            needs_seek = false;
+            seek(self, frame);
+        }
+
+        while (input_cursor < input_actions.size() && input_actions[input_cursor].frame <= frame) {
+            apply_input(self, input_actions[input_cursor].flags);
+            input_cursor++;
         }
     }
-    
-    void update_physics(GJBaseGameLayer *self, float delta) {
-        // Do not waste precious processing power
+
+    void update_physics(GJBaseGameLayer *self) {
         if (current_state == state::none) return;
 
         frame_t frame = get_frame();
+        if (frame == last_physics_frame) return;
+        last_physics_frame = frame;
 
         if (current_state == state::recording) {
-            bool recorded_p1 = physic_player_1_actions.size() && physic_player_1_actions.back().frame >= frame;
-            bool recorded_p2 = physic_player_2_actions.size() && physic_player_1_actions.back().frame >= frame;
-
-            if (!recorded_p1) {
-                physic_player_1_actions.push_back(physic_action {
-                    frame,
-                    self->m_player1->m_position.x,
-                    self->m_player1->m_position.y,
-                    self->m_player1->getRotation(),
-                    self->m_player1->m_yVelocity,
-                });
-            }
-
-            if (!recorded_p2 && self->m_gameState.m_isDualMode) {
-                physic_player_2_actions.push_back(physic_action {
-                    frame,
-                    self->m_player2->m_position.x,
-                    self->m_player2->m_position.y,
-                    self->m_player2->getRotation(),
-                    self->m_player2->m_yVelocity,
-                });
-            }
+            record_physics(physic_player_1_actions, self->m_player1, frame);
+            if (self->m_gameState.m_isDualMode) record_physics(physic_player_2_actions, self->m_player2, frame);
         } else if (current_state == state::playing) {
-            if (current_physic_player_1_action < physic_player_1_actions.size()) {
-                while (current_physic_player_1_action < physic_player_1_actions.size() && physic_player_1_actions[current_physic_player_1_action].frame < frame) {
-                    current_physic_player_1_action++;
-                }
-                physic_action this_action = physic_player_1_actions[current_physic_player_1_action];
-                if (this_action.frame == frame) {
-                    self->m_player1->m_position.x = this_action.x;
-                    self->m_player1->m_position.y = this_action.y;
-                    self->m_player1->setRotation(this_action.rotation);
-                    self->m_player1->m_yVelocity = this_action.y_velocity;
-                }
-            }
-            
-            if (current_physic_player_2_action < physic_player_2_actions.size()) {
-                while (current_physic_player_2_action < physic_player_2_actions.size() && physic_player_2_actions[current_physic_player_2_action].frame < frame) {
-                    current_physic_player_2_action++;
-                }
-                physic_action this_action = physic_player_2_actions[current_physic_player_2_action];
-                if (this_action.frame == frame) {
-                    self->m_player2->m_position.x = this_action.x;
-                    self->m_player2->m_position.y = this_action.y;
-                    self->m_player2->setRotation(this_action.rotation);
-                    self->m_player2->m_yVelocity = this_action.y_velocity;
-                }
-            }
+            play_physics(physic_player_1_actions, physic_cursor_1, self->m_player1, frame);
+            if (self->m_gameState.m_isDualMode) play_physics(physic_player_2_actions, physic_cursor_2, self->m_player2, frame);
         }
     }
 
-    void clear() {
-        current_input_action = 0;
-        current_physic_player_1_action = 0;
-        current_physic_player_2_action = 0;
-
-        input_actions.resize(0);
-        physic_player_1_actions.resize(0);
-        physic_player_2_actions.resize(0);
+    void clear(void) {
+        input_actions.clear();
+        physic_player_1_actions.clear();
+        physic_player_2_actions.clear();
+        state_changed();
     }
-    
-    void save(std::string name) {
-        std::ofstream file(uv::macro_path / (name + ".uv"), std::ios::binary);
 
-        file.write(reinterpret_cast<const char*>("UVBOT"), 5);
-        file.write(reinterpret_cast<const char*>(&macro_version), 1);
-
-        int input_action_amount = input_actions.size();
-        int physic_player_1_action_amount = physic_player_1_actions.size();
-        int physic_player_2_action_amount = physic_player_2_actions.size();
-
-        file.write(reinterpret_cast<char*>(&record_tps), sizeof(float));
-
-        file.write(reinterpret_cast<char*>(&input_action_amount), sizeof(int));
-        file.write(reinterpret_cast<char*>(&physic_player_1_action_amount), sizeof(int));
-        file.write(reinterpret_cast<char*>(&physic_player_2_action_amount), sizeof(int));
-
-        for (auto &i : input_actions) {
-            file.write(reinterpret_cast<char*>(&i.frame), sizeof(frame_t));
-            file.write(reinterpret_cast<char*>(&i.flags), 1);
+    bool save(std::string name) {
+        std::ofstream file(uv::macro_dir() / (name + ".uv"), std::ios::binary);
+        if (!file) {
+            geode::log::warn("Error saving macro file: Couldn't open the file for writing");
+            return false;
         }
-        
-        for (auto &i : physic_player_1_actions) {
-            file.write(reinterpret_cast<char*>(&i.frame), sizeof(frame_t));
-            file.write(reinterpret_cast<char*>(&i.x), sizeof(float));
-            file.write(reinterpret_cast<char*>(&i.y), sizeof(float));
-            file.write(reinterpret_cast<char*>(&i.rotation), sizeof(float));
-            file.write(reinterpret_cast<char*>(&i.y_velocity), sizeof(double));
+
+        file.write("UVBOT", 5);
+        write_value(file, macro_version);
+
+        int input_action_amount = static_cast<int>(input_actions.size());
+        int physic_player_1_action_amount = static_cast<int>(physic_player_1_actions.size());
+        int physic_player_2_action_amount = static_cast<int>(physic_player_2_actions.size());
+
+        write_value(file, record_tps);
+
+        write_value(file, input_action_amount);
+        write_value(file, physic_player_1_action_amount);
+        write_value(file, physic_player_2_action_amount);
+
+        for (auto const &i : input_actions) {
+            write_value(file, i.frame);
+            write_value(file, i.flags);
         }
-        
-        for (auto &i : physic_player_2_actions) {
-            file.write(reinterpret_cast<char*>(&i.frame), sizeof(frame_t));
-            file.write(reinterpret_cast<char*>(&i.x), sizeof(float));
-            file.write(reinterpret_cast<char*>(&i.y), sizeof(float));
-            file.write(reinterpret_cast<char*>(&i.rotation), sizeof(float));
-            file.write(reinterpret_cast<char*>(&i.y_velocity), sizeof(double));
-        }
-        
-        file.write(reinterpret_cast<const char*>("TOBVU"), 5);
+
+        write_physics(file, physic_player_1_actions);
+        write_physics(file, physic_player_2_actions);
+
+        file.write("TOBVU", 5);
+        file.flush();
+        return static_cast<bool>(file);
     }
-    
-    void load(std::string name) {
+
+    bool load(std::string name) {
         clear();
-        
-        std::ifstream file(uv::macro_path / (name + ".uv"), std::ios::binary);
 
-        char magic[5];
-        file.read(reinterpret_cast<char*>(magic), 5);
-        if (std::memcmp(magic, "UVBOT", 5) != 0) {
+        std::ifstream file(uv::macro_dir() / (name + ".uv"), std::ios::binary);
+        if (!file) {
+            geode::log::warn("Error loading macro file: Couldn't open the file");
+            return false;
+        }
+
+        char magic[5] = {};
+        file.read(magic, 5);
+        if (!file || std::memcmp(magic, "UVBOT", 5) != 0) {
             geode::log::warn("Error loading macro file: Invalid starting magic sequence");
-            return;
+            return false;
         }
 
-        unsigned char version;
-        file.read(reinterpret_cast<char*>(&version), 1);
-        if (version != macro_version && version != 1) {
+        unsigned char version = 0;
+        if (!read_value(file, version) || (version != macro_version && version != 1)) {
             geode::log::warn("Error loading macro file: Version mismatch");
-            return;
+            return false;
         }
+
+        float tps = 240.0f;
+        if (version != 1 && !read_value(file, tps)) {
+            geode::log::warn("Error loading macro file: Unexpected end of file");
+            return false;
+        }
+        if (!(tps >= 240.0f)) tps = 240.0f;
 
         int input_action_amount = 0;
         int physic_player_1_action_amount = 0;
         int physic_player_2_action_amount = 0;
 
-        float tps;
-        if (version == 1) tps = 240.0f;
-        else file.read(reinterpret_cast<char*>(&tps), sizeof(float));
-        uv::hacks::set("tps", tps);
-        
-        file.read(reinterpret_cast<char*>(&input_action_amount), sizeof(int));
-        file.read(reinterpret_cast<char*>(&physic_player_1_action_amount), sizeof(int));
-        file.read(reinterpret_cast<char*>(&physic_player_2_action_amount), sizeof(int));
+        if (!read_value(file, input_action_amount) || !read_value(file, physic_player_1_action_amount) || !read_value(file, physic_player_2_action_amount)) {
+            geode::log::warn("Error loading macro file: Unexpected end of file");
+            return false;
+        }
 
-        for (int i = 0; i < input_action_amount; i++) {
+        if (input_action_amount < 0 || physic_player_1_action_amount < 0 || physic_player_2_action_amount < 0) {
+            geode::log::warn("Error loading macro file: Corrupted action counts");
+            return false;
+        }
+
+        bool ok = true;
+
+        for (int i = 0; i < input_action_amount && ok; i++) {
             input_action action;
-            file.read(reinterpret_cast<char*>(&action.frame), sizeof(frame_t));
-            file.read(reinterpret_cast<char*>(&action.flags), 1);
-            input_actions.push_back(action);
+            ok = read_value(file, action.frame) && read_value(file, action.flags);
+            if (ok) input_actions.push_back(action);
         }
 
-        for (int i = 0; i < physic_player_1_action_amount; i++) {
-            physic_action action;
-            file.read(reinterpret_cast<char*>(&action.frame), sizeof(frame_t));
-            file.read(reinterpret_cast<char*>(&action.x), sizeof(float));
-            file.read(reinterpret_cast<char*>(&action.y), sizeof(float));
-            file.read(reinterpret_cast<char*>(&action.rotation), sizeof(float));
-            file.read(reinterpret_cast<char*>(&action.y_velocity), sizeof(double));
-            physic_player_1_actions.push_back(action);
+        if (ok) ok = read_physics(file, physic_player_1_actions, physic_player_1_action_amount);
+        if (ok) ok = read_physics(file, physic_player_2_actions, physic_player_2_action_amount);
+
+        char end_magic[5] = {};
+        if (ok) {
+            file.read(end_magic, 5);
+            ok = static_cast<bool>(file) && std::memcmp(end_magic, "TOBVU", 5) == 0;
         }
-        
-        for (int i = 0; i < physic_player_2_action_amount; i++) {
-            physic_action action;
-            file.read(reinterpret_cast<char*>(&action.frame), sizeof(frame_t));
-            file.read(reinterpret_cast<char*>(&action.x), sizeof(float));
-            file.read(reinterpret_cast<char*>(&action.y), sizeof(float));
-            file.read(reinterpret_cast<char*>(&action.rotation), sizeof(float));
-            file.read(reinterpret_cast<char*>(&action.y_velocity), sizeof(double));
-            physic_player_2_actions.push_back(action);
-        }
-        
-        file.read(reinterpret_cast<char*>(magic), 5);
-        if (std::memcmp(magic, "TOBVU", 5) != 0) {
+
+        if (!ok) {
             clear();
-            geode::log::warn("Error loading macro file: Invalid ending magic sequence");
-            return;
+            geode::log::warn("Error loading macro file: Invalid or truncated data");
+            return false;
         }
+
+        std::stable_sort(input_actions.begin(), input_actions.end(), [](input_action const &a, input_action const &b) { return a.frame < b.frame; });
+        std::stable_sort(physic_player_1_actions.begin(), physic_player_1_actions.end(), [](physic_action const &a, physic_action const &b) { return a.frame < b.frame; });
+        std::stable_sort(physic_player_2_actions.begin(), physic_player_2_actions.end(), [](physic_action const &a, physic_action const &b) { return a.frame < b.frame; });
+
+        uv::hacks::set<float>("tps", tps);
+        record_tps = tps;
+        uv::hacks::cache::refresh();
+        return true;
     }
 }
-
-/*class $modify(PlayerObject) {
-    void pushButton(PlayerButton button) {
-        if (uv::bot::current_state != uv::bot::playing || uv::bot::permit_press) PlayerObject::pushButton(button);
-    }
-    
-    void releaseButton(PlayerButton button) {
-        if (uv::bot::current_state != uv::bot::playing || uv::bot::permit_press) PlayerObject::releaseButton(button);
-    }
-};*/
 
 class $modify(GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
@@ -280,13 +366,12 @@ class $modify(GJBaseGameLayer) {
         if (uv::bot::button(down, button, isPlayer1)) GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
 
-    void processCommands(float dt, bool is_half_tick, bool is_last_tick) {
-        if (!PlayLayer::get()) {
-            GJBaseGameLayer::processCommands(dt, is_half_tick, is_last_tick);
-            return;
-        }
-        GJBaseGameLayer::processCommands(dt, is_half_tick, is_last_tick);
-        uv::bot::update_input(this, dt);
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        if (!PlayLayer::get()) return;
+        if (uv::bot::current_state == uv::bot::state::none) return;
+        uv::bot::update_input(this);
+        if (uv::hacks::cache::accuracy_fix) uv::bot::update_physics(this);
     }
 
     void update(float dt) {
@@ -294,8 +379,16 @@ class $modify(GJBaseGameLayer) {
             GJBaseGameLayer::update(dt);
             return;
         }
+
+        if (uv::hacks::frame_stepper::on) {
+            if (uv::hacks::frame_stepper::step_for > 0) {
+                uv::hacks::frame_stepper::step_for--;
+                GJBaseGameLayer::update(1.0f / uv::hacks::cache::tps);
+            }
+            return;
+        }
+
         GJBaseGameLayer::update(dt);
-        if (uv::hacks::get("accuracy-fix", true)) uv::bot::update_physics(this, dt);
     }
 };
 
@@ -304,7 +397,7 @@ class $modify(PlayLayer) {
         PlayLayer::resetLevel();
         uv::bot::reset();
     }
-    
+
     void playEndAnimationToPos(cocos2d::CCPoint p1) {
         PlayLayer::playEndAnimationToPos(p1);
         if (uv::bot::current_state == uv::bot::state::recording) uv::bot::current_state = uv::bot::state::none;

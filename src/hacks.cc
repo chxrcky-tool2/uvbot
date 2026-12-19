@@ -10,12 +10,125 @@
 
 #include "common.hh"
 
-static bool debug_update = false;
-static std::chrono::steady_clock::time_point last_time, now;
-static std::chrono::steady_clock::duration accumulator;
-static float left_over = 0.0f;
+namespace uv::hacks::cache {
+    bool dirty = true;
 
-#define POLYGON_FROM_RECT(r) { cocos2d::CCPoint((r).getMinX(), (r).getMinY()), cocos2d::CCPoint((r).getMaxX(), (r).getMinY()), cocos2d::CCPoint((r).getMaxX(), (r).getMaxY()), cocos2d::CCPoint((r).getMinX(), (r).getMaxY()) }
+    bool accuracy_fix = true, practice_fix = true;
+    bool speedhack = false, speedhack_classic = false, lock_delta = false;
+    bool hitboxes = false, trajectory = false;
+    bool noclip = false, noclip_p1 = false, noclip_p2 = false;
+    bool layout_mode = false, layout_shake = true, show_triggers = false, copy_hack = false;
+
+    float tps = 240.0f, speedhack_multiplier = 1.0f, hitboxes_thickness = 0.3f;
+    int trajectory_length = 100;
+
+    cocos2d::ccColor4F hazards = { 1.0f, 0.0f, 0.0f, 1.0f }, hazards_fill = { 1.0f, 0.0f, 0.0f, 0.2f };
+    cocos2d::ccColor4F solids = { 0.0f, 0.0f, 1.0f, 1.0f }, solids_fill = { 0.0f, 0.0f, 1.0f, 0.2f };
+    cocos2d::ccColor4F specials = { 0.0f, 1.0f, 0.0f, 1.0f }, specials_fill = { 0.0f, 1.0f, 0.0f, 0.2f };
+    cocos2d::ccColor4F player = { 1.0f, 1.0f, 0.0f, 1.0f }, player_fill = { 1.0f, 1.0f, 0.0f, 0.2f };
+    cocos2d::ccColor3B lm_bg = { 0, 0, 0 }, lm_ground = { 0, 0, 0 }, lm_line = { 255, 255, 255 }, lm_mg = { 0, 0, 0 }, lm_ee = { 255, 255, 255 };
+
+    namespace {
+        cocos2d::ccColor4F color4(std::string const &id, std::array<float, 4> const &fallback) {
+            std::vector<float> v = get<std::vector<float>>(id, std::vector<float>(fallback.begin(), fallback.end()));
+            if (v.size() < 4) v.assign(fallback.begin(), fallback.end());
+            return cocos2d::ccColor4F { v[0], v[1], v[2], v[3] };
+        }
+
+        unsigned char to_byte(float value) {
+            return static_cast<unsigned char>(std::clamp(value, 0.0f, 1.0f) * 255.0f);
+        }
+
+        cocos2d::ccColor3B color3(std::string const &id, std::array<float, 3> const &fallback) {
+            std::vector<float> v = get<std::vector<float>>(id, std::vector<float>(fallback.begin(), fallback.end()));
+            if (v.size() < 3) v.assign(fallback.begin(), fallback.end());
+            return cocos2d::ccColor3B { to_byte(v[0]), to_byte(v[1]), to_byte(v[2]) };
+        }
+    }
+
+    void refresh(void) {
+        dirty = false;
+
+        accuracy_fix = get<bool>("accuracy-fix", true);
+        practice_fix = get<bool>("practice-fix", true);
+        speedhack = get<bool>("speedhack", false);
+        speedhack_classic = get<bool>("speedhack-classic", false);
+        lock_delta = get<bool>("lock-delta", false);
+        hitboxes = get<bool>("hitboxes", false);
+        trajectory = get<bool>("hitboxes-trajectory", false);
+        noclip = get<bool>("noclip", false);
+        noclip_p1 = get<bool>("noclip-p1", false);
+        noclip_p2 = get<bool>("noclip-p2", false);
+        layout_mode = get<bool>("layout-mode", false);
+        layout_shake = get<bool>("layout-mode-shake", true);
+        show_triggers = get<bool>("show-triggers", false);
+        copy_hack = get<bool>("copy-hack", false);
+
+        float saved_tps = get<float>("tps", 240.0f);
+        tps = saved_tps >= 240.0f ? saved_tps : 240.0f;
+        speedhack_multiplier = get<float>("speedhack-multiplier", 1.0f);
+        if (!(speedhack_multiplier > 0.0f)) speedhack_multiplier = 1.0f;
+        hitboxes_thickness = get<float>("hitboxes-thickness", 0.3f);
+        trajectory_length = std::max(1, get<int>("hitboxes-trajectory-length", 100));
+
+        hazards = color4("hitboxes-color-hazards", { 1.0f, 0.0f, 0.0f, 1.0f });
+        hazards_fill = color4("hitboxes-color-fill-hazards", { 1.0f, 0.0f, 0.0f, 0.2f });
+        solids = color4("hitboxes-color-solids", { 0.0f, 0.0f, 1.0f, 1.0f });
+        solids_fill = color4("hitboxes-color-fill-solids", { 0.0f, 0.0f, 1.0f, 0.2f });
+        specials = color4("hitboxes-color-specials", { 0.0f, 1.0f, 0.0f, 1.0f });
+        specials_fill = color4("hitboxes-color-fill-specials", { 0.0f, 1.0f, 0.0f, 0.2f });
+        player = color4("hitboxes-color-player", { 1.0f, 1.0f, 0.0f, 1.0f });
+        player_fill = color4("hitboxes-color-fill-player", { 1.0f, 1.0f, 0.0f, 0.2f });
+
+        lm_bg = color3("layout-mode-bg-color", { 0.0f, 0.0f, 0.0f });
+        lm_ground = color3("layout-mode-ground-color", { 0.0f, 0.0f, 0.0f });
+        lm_line = color3("layout-mode-line-color", { 1.0f, 1.0f, 1.0f });
+        lm_mg = color3("layout-mode-mg-color", { 0.0f, 0.0f, 0.0f });
+        lm_ee = color3("layout-mode-ee-color", { 1.0f, 1.0f, 1.0f });
+    }
+
+    void refresh_if_dirty(void) {
+        if (dirty) refresh();
+    }
+}
+
+namespace {
+    bool debug_update = false;
+    std::chrono::steady_clock::time_point last_time;
+    std::chrono::steady_clock::duration accumulator;
+    double left_over = 0.0;
+
+    bool same_color(cocos2d::ccColor4F const &c, float r, float g, float b) {
+        return c.r == r && c.g == g && c.b == b;
+    }
+
+    void recolor(cocos2d::ccColor4F const &border, cocos2d::ccColor4F const &fill, cocos2d::ccColor4F &out_border, cocos2d::ccColor4F &out_fill) {
+        namespace c = uv::hacks::cache;
+        if (same_color(border, 1.0f, 0.0f, 0.0f)) {
+            out_border = c::hazards;
+            out_fill = c::hazards_fill;
+        } else if (same_color(border, 0.0f, 0.25f, 1.0f)) {
+            out_border = c::solids;
+            out_fill = c::solids_fill;
+        } else if (same_color(border, 0.0f, 1.0f, 0.0f)) {
+            out_border = c::specials;
+            out_fill = c::specials_fill;
+        } else if (same_color(border, 1.0f, 1.0f, 0.0f)) {
+            out_border = c::player;
+            out_fill = c::player_fill;
+        } else {
+            out_border = border;
+            out_fill = fill;
+        }
+    }
+
+    void polygon_from_rect(cocos2d::CCRect const &r, cocos2d::CCPoint out[4]) {
+        out[0] = cocos2d::CCPoint(r.getMinX(), r.getMinY());
+        out[1] = cocos2d::CCPoint(r.getMaxX(), r.getMinY());
+        out[2] = cocos2d::CCPoint(r.getMaxX(), r.getMaxY());
+        out[3] = cocos2d::CCPoint(r.getMinX(), r.getMaxY());
+    }
+}
 
 class $modify(GJBaseGameLayer) {
     void updateDebugDraw(void) {
@@ -23,42 +136,43 @@ class $modify(GJBaseGameLayer) {
         GJBaseGameLayer::updateDebugDraw();
         debug_update = false;
 
-        // Thanks toby
-        
         const cocos2d::ccColor4F blank {0.0f, 0.0f, 0.0f, 0.0f};
         const cocos2d::ccColor4F yellow {1.0f, 1.0f, 0.0f, 1.0f};
         const cocos2d::ccColor4F red {1.0f, 0.0f, 0.0f, 1.0f};
-        
-        cocos2d::CCPoint player_1_polygon[] = POLYGON_FROM_RECT(this->m_player1->getObjectRect());
-        this->m_debugDrawNode->drawPolygon(player_1_polygon, 4, blank, 0, yellow);
 
-        if (this->m_gameState.m_isDualMode) {
-            cocos2d::CCPoint player_2_polygon[] = POLYGON_FROM_RECT(this->m_player2->getObjectRect());
-            this->m_debugDrawNode->drawPolygon(player_2_polygon, 4, blank, 0, yellow);
+        cocos2d::CCPoint polygon[4];
+
+        if (this->m_player1) {
+            polygon_from_rect(this->m_player1->getObjectRect(), polygon);
+            this->m_debugDrawNode->drawPolygon(polygon, 4, blank, 0, yellow);
+        }
+
+        if (this->m_gameState.m_isDualMode && this->m_player2) {
+            polygon_from_rect(this->m_player2->getObjectRect(), polygon);
+            this->m_debugDrawNode->drawPolygon(polygon, 4, blank, 0, yellow);
         }
 
         if (this->m_anticheatSpike) {
-            cocos2d::CCPoint anticheat_spike[] = POLYGON_FROM_RECT(this->m_anticheatSpike->getObjectRect());
-            this->m_debugDrawNode->drawPolygon(anticheat_spike, 4, blank, 0, red);
+            polygon_from_rect(this->m_anticheatSpike->getObjectRect(), polygon);
+            this->m_debugDrawNode->drawPolygon(polygon, 4, blank, 0, red);
         }
     }
 
-    // Thanks zilko
     float getModifiedDelta(float delta) {
-        if (uv::hacks::get("tps", 240.0f) <= 240.0f) return GJBaseGameLayer::getModifiedDelta(delta);
-        
+        float tps = uv::hacks::cache::tps;
+        if (tps <= 240.0f) return GJBaseGameLayer::getModifiedDelta(delta);
+
         if (this->m_resumeTimer > 0) {
             this->m_resumeTimer--;
             delta = 0.0f;
         }
 
-        // I have no idea
         float timewarp = std::min(this->m_gameState.m_timeWarp, 1.0f);
-        float new_delta = 1.0f / uv::hacks::get("tps", 240.0f);
+        float new_delta = 1.0f / tps;
         double var1 = delta + this->m_extraDelta;
         float var2 = std::round(var1 / (timewarp * new_delta));
         double var3 = var2 * timewarp * new_delta;
-        
+
         m_extraDelta = var1 - var3;
 
         return var3;
@@ -67,14 +181,13 @@ class $modify(GJBaseGameLayer) {
 
 class $modify(PlayLayer) {
     void addObject(GameObject *obj) {
-        if (uv::hacks::get("layout-mode", false)) {
+        if (uv::hacks::cache::layout_mode) {
             obj->m_detailUsesHSV = false;
             obj->m_baseUsesHSV = false;
             obj->setOpacity(255);
             obj->setVisible(true);
-            
+
             switch (obj->m_objectID) {
-            // Thanks toby
             case 899:
             case 900:
             case 29:
@@ -111,77 +224,72 @@ class $modify(PlayLayer) {
             case 3608:
                 return;
             }
-            if (obj->m_objectID == 1520 && uv::hacks::get("layout-mode-shake", true)) return;
+            if (obj->m_objectID == 1520 && uv::hacks::cache::layout_shake) return;
         }
-        
+
         PlayLayer::addObject(obj);
     }
-    
+
     void updateProgressbar(void) {
         PlayLayer::updateProgressbar();
 
-        // 0166 -> Is "Show Hitboxes" option on?
-        if (uv::hacks::get("hitboxes", false) && (!this->m_isPracticeMode || !GameManager::get()->getGameVariable("0166"))) PlayLayer::updateDebugDraw();
-        this->m_debugDrawNode->setVisible(uv::hacks::get("hitboxes", false));
+        bool show = uv::hacks::cache::hitboxes;
+        if (show && (!this->m_isPracticeMode || !GameManager::get()->getGameVariable("0166"))) PlayLayer::updateDebugDraw();
+        if (this->m_debugDrawNode) this->m_debugDrawNode->setVisible(show);
     }
 
-    #define FLOAT_COL_TO_COLOR3B(x) (cocos2d::ccColor3B { static_cast<unsigned char>((x)[0] * 255), static_cast<unsigned char>((x)[1] * 255), static_cast<unsigned char>((x)[1] * 255) })
-    
-    // Thanks toby
     void updateColor(cocos2d::ccColor3B &color, float fadeTime, int colorID, bool blending, float opacity, cocos2d::ccHSVValue &copyHSV, int colorIDToCopy, bool copyOpacity, EffectGameObject *callerObject, int unk1, int unk2) {
         cocos2d::ccColor3B copy_color = color;
-        if (uv::hacks::get("layout-mode", false)) {
-            std::vector<float> bg = uv::hacks::get<std::vector<float>>("layout-mode-bg-color", { 0.0f, 0.0f, 0.0f });
-            std::vector<float> g  = uv::hacks::get<std::vector<float>>("layout-mode-ground-color", { 0.0f, 0.0f, 0.0f });
-            std::vector<float> l  = uv::hacks::get<std::vector<float>>("layout-mode-line-color", { 1.0f, 1.0f, 1.0f });
-            std::vector<float> mg = uv::hacks::get<std::vector<float>>("layout-mode-mg-color", { 0.0f, 0.0f, 0.0f });
-            std::vector<float> ee = uv::hacks::get<std::vector<float>>("layout-mode-ee-color", { 1.0f, 1.0f, 1.0f });
-            
-            if (colorID == 1000) copy_color = FLOAT_COL_TO_COLOR3B(bg);
-            else if (colorID == 1001) copy_color = FLOAT_COL_TO_COLOR3B(g);
-            else if (colorID == 1002) copy_color = FLOAT_COL_TO_COLOR3B(l);
-            else if (colorID == 1009) copy_color = FLOAT_COL_TO_COLOR3B(g);
-            else if (colorID == 1013 || colorID == 1014) copy_color = FLOAT_COL_TO_COLOR3B(mg);
-            else copy_color = FLOAT_COL_TO_COLOR3B(ee);
+        if (uv::hacks::cache::layout_mode) {
+            namespace c = uv::hacks::cache;
+            if (colorID == 1000) copy_color = c::lm_bg;
+            else if (colorID == 1001) copy_color = c::lm_ground;
+            else if (colorID == 1002) copy_color = c::lm_line;
+            else if (colorID == 1009) copy_color = c::lm_ground;
+            else if (colorID == 1013 || colorID == 1014) copy_color = c::lm_mg;
+            else copy_color = c::lm_ee;
             blending = false;
         }
 
         PlayLayer::updateColor(copy_color, fadeTime, colorID, blending, opacity, copyHSV, colorIDToCopy, copyOpacity, callerObject, unk1, unk2);
     }
-    
+
     void update(float delta) {
-        if (uv::hacks::get("tps", 240.0f) <= 240.0f) { PlayLayer::update(delta); return; }
-
-        float target_delta = 1.0f / uv::hacks::get("tps", 240.0f);
-        float real_delta = delta + left_over;
-        if (real_delta > delta && target_delta < delta) real_delta = delta;
-
-        auto start = std::chrono::high_resolution_clock::now();
-        int multiplier = static_cast<int>(real_delta / target_delta);
-
-        for (int i = 0; i < multiplier; i++) {
-            PlayLayer::update(target_delta);
-            if (std::chrono::high_resolution_clock::now() - start > std::chrono::duration<double, std::milli>(16.666f)) {
-                multiplier = i + 1;
-                break;
-            }
+        float tps = uv::hacks::cache::tps;
+        if (tps <= 240.0f) {
+            left_over = 0.0;
+            PlayLayer::update(delta);
+            return;
         }
-        
-        left_over += (delta - target_delta * multiplier);
-    }
 
-    // NOTE: to achive TPS lower than 240.0f you need to midhook update
-    // Geode can not do that right now :(
+        float target_delta = 1.0f / tps;
+        left_over += delta;
+        int steps = static_cast<int>(left_over / target_delta);
+        if (steps < 1) return;
+
+        auto start = std::chrono::steady_clock::now();
+        const std::chrono::duration<double, std::milli> budget(16.666);
+
+        int done = 0;
+        for (; done < steps;) {
+            PlayLayer::update(target_delta);
+            done++;
+            if (std::chrono::steady_clock::now() - start > budget) break;
+        }
+
+        left_over -= static_cast<double>(target_delta) * done;
+        if (left_over > delta) left_over = delta;
+        if (left_over < 0.0) left_over = 0.0;
+    }
 };
 
 class $modify(GameObject) {
     void addGlow(std::string p0) {
         GameObject::addGlow(p0);
-        if (uv::hacks::get("layout-mode", false) && this->m_objectType == GameObjectType::Decoration) this->m_isHide = true;
-        if (uv::hacks::get("show-triggers", false) && this->isTrigger()) this->m_isHide = false;
+        if (uv::hacks::cache::layout_mode && this->m_objectType == GameObjectType::Decoration) this->m_isHide = true;
+        if (uv::hacks::cache::show_triggers && this->isTrigger()) this->m_isHide = false;
     }
 
-    // Thanks cvolton, unthanks robtop
     void determineSlopeDirection() {
         if (debug_update) return;
         GameObject::determineSlopeDirection();
@@ -190,15 +298,19 @@ class $modify(GameObject) {
 
 class $modify(cocos2d::CCScheduler) {
     void update(float dt) {
-        if (uv::hacks::get("speedhack", false) && !uv::hacks::get("speedhack-classic", false)) dt *= uv::hacks::get("speedhack-multiplier", 1.0f);
+        uv::hacks::cache::refresh_if_dirty();
+
+        if (uv::hacks::cache::lock_delta) dt = static_cast<float>(cocos2d::CCDirector::get()->getAnimationInterval());
+        if (uv::hacks::cache::speedhack && !uv::hacks::cache::speedhack_classic) dt *= uv::hacks::cache::speedhack_multiplier;
+
         CCScheduler::update(dt);
     }
 };
 
 class $modify(LevelInfoLayer) {
     bool init(GJGameLevel *level, bool challenge) {
-        if (uv::hacks::get("copy-hack", false)) level->m_password = 1;
-        
+        if (uv::hacks::cache::copy_hack) level->m_password = 1;
+
         return LevelInfoLayer::init(level, challenge);
     }
 };
@@ -209,72 +321,43 @@ class $modify(cocos2d::CCDirector) {
         last_time = std::chrono::steady_clock::now();
         return true;
     }
-    
+
     void drawScene(void) {
-        if (uv::hacks::get("speedhack", false) && uv::hacks::get("speedhack-classic", false)) {
-            now = std::chrono::steady_clock::now();
+        if (uv::hacks::cache::speedhack && uv::hacks::cache::speedhack_classic) {
+            auto now = std::chrono::steady_clock::now();
             accumulator += now - last_time;
             last_time = now;
 
-            double frame_length = this->getAnimationInterval() * (1.0 / uv::hacks::get("speedhack-multiplier", 1.0f));
-            
+            double frame_length = this->getAnimationInterval() * (1.0 / uv::hacks::cache::speedhack_multiplier);
+
             if (std::chrono::duration<double>(accumulator).count() < frame_length) return;
-            accumulator -= std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(accumulator));
+            accumulator = std::chrono::steady_clock::duration::zero();
         }
 
         cocos2d::CCDirector::drawScene();
     }
 };
 
-#define COLOR4F_EQUALS(c, cr, cg, cb) ((c).r == (cr) && (c).g == (cg) && (c).b == (cb))
-#define FLOAT4_TO_COLOR4F(a) (cocos2d::ccColor4F { (a)[0], (a)[1], (a)[2], (a)[3] })
-
 class $modify(cocos2d::CCDrawNode) {
     bool drawPolygon(cocos2d::CCPoint *vertex, unsigned int count, const cocos2d::ccColor4F &fillColor, float thickness, const cocos2d::ccColor4F &borderColor) {
-        thickness = uv::hacks::get("hitboxes-thickness", 0.3f);
+        if (!uv::hacks::cache::hitboxes) return cocos2d::CCDrawNode::drawPolygon(vertex, count, fillColor, thickness, borderColor);
+
+        thickness = uv::hacks::cache::hitboxes_thickness;
 
         cocos2d::ccColor4F copy_color, copy_fill_color;
-        if (COLOR4F_EQUALS(borderColor, 1.0f, 0.0f, 0.0f)) {
-            copy_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-hazards", { 1.0f, 0.0f, 0.0f, 1.0f }));
-            copy_fill_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-fill-hazards", { 1.0f, 0.0f, 0.0f, 0.2f }));
-        } else if (COLOR4F_EQUALS(borderColor, 0.0f, 0.25f, 1.0f)) {
-            copy_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-solids", { 0.0f, 0.0f, 1.0f, 1.0f }));
-            copy_fill_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-fill-solids", { 0.0f, 0.0f, 1.0f, 0.2f }));
-        } else if (COLOR4F_EQUALS(borderColor, 0.0f, 1.0f, 0.0f)) {
-            copy_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-specials", { 0.0f, 1.0f, 0.0f, 1.0f }));
-            copy_fill_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-fill-specials", { 0.0f, 1.0f, 0.0f, 0.2f }));
-        } else if (COLOR4F_EQUALS(borderColor, 1.0f, 1.0f, 0.0f)) {
-            copy_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-player", { 1.0f, 1.0f, 0.0f, 1.0f }));
-            copy_fill_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-fill-player", { 1.0f, 1.0f, 0.0f, 0.2f }));
-        } else {
-            copy_color = borderColor;
-            copy_fill_color = fillColor;
-        }
+        recolor(borderColor, fillColor, copy_color, copy_fill_color);
 
         return cocos2d::CCDrawNode::drawPolygon(vertex, count, copy_fill_color, thickness, copy_color);
     }
-    
+
     bool drawCircle(const cocos2d::CCPoint &position, float radius, const cocos2d::ccColor4F &color, float thickness, const cocos2d::ccColor4F &borderColor, unsigned int segments) {
-        thickness = uv::hacks::get("hitboxes-thickness", 0.3f);
+        if (!uv::hacks::cache::hitboxes) return cocos2d::CCDrawNode::drawCircle(position, radius, color, thickness, borderColor, segments);
+
+        thickness = uv::hacks::cache::hitboxes_thickness;
         this->m_bUseArea = false;
 
         cocos2d::ccColor4F copy_color, copy_fill_color;
-        if (COLOR4F_EQUALS(borderColor, 1.0f, 0.0f, 0.0f)) {
-            copy_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-hazards", { 1.0f, 0.0f, 0.0f, 1.0f }));
-            copy_fill_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-fill-hazards", { 1.0f, 0.0f, 0.0f, 0.2f }));
-        } else if (COLOR4F_EQUALS(borderColor, 0.0f, 0.25f, 1.0f)) {
-            copy_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-solids", { 0.0f, 0.0f, 1.0f, 1.0f }));
-            copy_fill_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-fill-solids", { 0.0f, 0.0f, 1.0f, 0.2f }));
-        } else if (COLOR4F_EQUALS(borderColor, 0.0f, 1.0f, 0.0f)) {
-            copy_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-specials", { 0.0f, 1.0f, 0.0f, 1.0f }));
-            copy_fill_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-fill-specials", { 0.0f, 1.0f, 0.0f, 0.2f }));
-        } else if (COLOR4F_EQUALS(borderColor, 1.0f, 1.0f, 0.0f)) {
-            copy_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-player", { 1.0f, 1.0f, 0.0f, 1.0f }));
-            copy_fill_color = FLOAT4_TO_COLOR4F(uv::hacks::get<std::vector<float>>("hitboxes-color-fill-player", { 1.0f, 1.0f, 0.0f, 0.2f }));
-        } else {
-            copy_color = borderColor;
-            copy_fill_color = color;
-        }
+        recolor(borderColor, color, copy_color, copy_fill_color);
 
         return cocos2d::CCDrawNode::drawCircle(position, radius, copy_fill_color, thickness, copy_color, segments);
     }
